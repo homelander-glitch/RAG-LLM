@@ -1,147 +1,275 @@
-import os
-from typing import List, Dict, Any, Optional
-from dotenv import load_dotenv
 
-import chromadb
-from chromadb.config import Settings as ChromaSettings
-from sentence_transformers import SentenceTransformer
+import os
+import json
+from typing import List, Dict, Any, Optional
+from threading import Lock
+
+from dotenv import load_dotenv
+from fastembed import TextEmbedding
+
+from app.database import get_connection
 
 load_dotenv()
 
-CHROMA_DIR = os.environ.get("CHROMA_DIR", "chroma_db")
-EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 COLLECTION_NAME = "academic_knowledge_base"
+CHROMA_DIR = "Supabase PostgreSQL / pgvector"
 
-_embedding_model: Optional[SentenceTransformer] = None
-_chroma_client: Optional[chromadb.PersistentClient] = None
-_collection = None
+_embedding_model = None
+_model_lock = Lock()
 
 
-def get_embedding_model() -> SentenceTransformer:
+def get_embedding_model():
     global _embedding_model
-    if _embedding_model is None:
-        try:
-            import torch
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        except Exception:
-            device = "cpu"
-        _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME, device=device)
-        try:
-            _embedding_model.encode(["warmup"], convert_to_numpy=True)
-        except Exception:
-            pass
+
+    with _model_lock:
+        if _embedding_model is None:
+            _embedding_model = TextEmbedding(
+                model_name=EMBEDDING_MODEL_NAME,
+                cache_dir=os.environ.get(
+                    "EMBEDDING_CACHE_DIR",
+                    "/tmp/embedding_cache"
+                ),
+                threads=1
+            )
+
     return _embedding_model
 
 
-def get_collection():
-    global _chroma_client, _collection
-    if _collection is None:
-        os.makedirs(CHROMA_DIR, exist_ok=True)
-        _chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
-        _collection = _chroma_client.get_or_create_collection(
-            name=COLLECTION_NAME,
-            metadata={"hnsw:space": "cosine"}
+def init_vector_store():
+    with get_connection() as conn:
+        conn.execute(
+            "SET search_path TO public, extensions"
         )
-    return _collection
+
+        conn.execute("""
+            CREATE EXTENSION IF NOT EXISTS vector
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS document_chunks (
+                chunk_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                page INTEGER DEFAULT 1,
+                content TEXT NOT NULL,
+                embedding vector(384) NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_chunks_user
+            ON document_chunks(user_id)
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_chunks_document
+            ON document_chunks(user_id, doc_id)
+        """)
+
+        conn.execute("""
+            ALTER TABLE document_chunks
+            ENABLE ROW LEVEL SECURITY
+        """)
 
 
-def add_chunks_to_vector_store(chunks: List[Dict[str, Any]]) -> int:
-    """Embeds and indexes chunks into ChromaDB."""
+def add_chunks_to_vector_store(
+    chunks: List[Dict[str, Any]]
+) -> int:
+
     if not chunks:
         return 0
 
-    collection = get_collection()
+    init_vector_store()
     model = get_embedding_model()
 
-    texts = [c["text"] for c in chunks]
-    ids = [c["chunk_id"] for c in chunks]
-    metadatas = [c["metadata"] for c in chunks]
+    with get_connection() as conn:
+        conn.execute(
+            "SET search_path TO public, extensions"
+        )
 
-    embeddings = model.encode(texts, convert_to_numpy=True).tolist()
+        for start in range(0, len(chunks), 8):
+            batch = chunks[start:start + 8]
+            texts = [c["text"] for c in batch]
 
-    collection.add(
-        ids=ids,
-        embeddings=embeddings,
-        documents=texts,
-        metadatas=metadatas
-    )
+            embeddings = list(
+                model.embed(texts, batch_size=8)
+            )
+
+            records = []
+
+            for chunk, embedding in zip(batch, embeddings):
+                meta = chunk["metadata"]
+
+                records.append((
+                    chunk["chunk_id"],
+                    meta["user_id"],
+                    meta["doc_id"],
+                    meta["filename"],
+                    meta.get("page", 1),
+                    chunk["text"],
+                    json.dumps(embedding.tolist())
+                ))
+
+            with conn.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO document_chunks (
+                        chunk_id,
+                        user_id,
+                        doc_id,
+                        filename,
+                        page,
+                        content,
+                        embedding
+                    )
+                    VALUES (
+                        %s, %s, %s, %s,
+                        %s, %s, %s::vector
+                    )
+                    ON CONFLICT (chunk_id)
+                    DO UPDATE SET
+                        content = EXCLUDED.content,
+                        embedding = EXCLUDED.embedding
+                    WHERE document_chunks.user_id
+                          = EXCLUDED.user_id
+                """, records)
+
     return len(chunks)
 
 
-def retrieve_top_chunks(query: str, user_id: Optional[str] = None, top_k: int = 4) -> List[Dict[str, Any]]:
-    """
-    Retrieves the top k most relevant chunks for a given query,
-    filtered strictly by user_id for multi-user privacy isolation.
-    """
-    collection = get_collection()
-    if collection.count() == 0:
+def retrieve_top_chunks(
+    query: str,
+    user_id: Optional[str] = None,
+    top_k: int = 4
+) -> List[Dict[str, Any]]:
+
+    if not user_id:
+        raise ValueError("User ID is required.")
+
+    init_vector_store()
+
+    with get_connection() as conn:
+        exists = conn.execute("""
+            SELECT 1
+            FROM document_chunks
+            WHERE user_id = %s
+            LIMIT 1
+        """, (user_id,)).fetchone()
+
+    if not exists:
         return []
 
     model = get_embedding_model()
-    query_embedding = model.encode([query], convert_to_numpy=True).tolist()
 
-    where_clause = {"user_id": user_id} if user_id else None
+    embedding = next(
+        iter(model.embed([query], batch_size=1))
+    )
 
-    # Determine query limits
-    n_results = min(top_k, collection.count())
-    
-    try:
-        results = collection.query(
-            query_embeddings=query_embedding,
-            n_results=n_results,
-            where=where_clause
+    query_vector = json.dumps(embedding.tolist())
+
+    with get_connection() as conn:
+        conn.execute(
+            "SET search_path TO public, extensions"
         )
-    except Exception:
-        # Fallback if where filter finds 0 items
-        return []
 
-    documents = results.get("documents", [[]])[0]
-    metadatas = results.get("metadatas", [[]])[0]
-    ids = results.get("ids", [[]])[0]
-    distances = results.get("distances", [[]])[0] if "distances" in results else []
+        rows = conn.execute("""
+            SELECT
+                chunk_id,
+                user_id,
+                doc_id,
+                filename,
+                page,
+                content,
+                embedding <=> %s::vector AS distance
+            FROM document_chunks
+            WHERE user_id = %s
+            ORDER BY distance ASC
+            LIMIT %s
+        """, (
+            query_vector,
+            user_id,
+            max(1, min(top_k, 20))
+        )).fetchall()
 
     retrieved = []
-    for idx in range(len(documents)):
+
+    for row in rows:
         retrieved.append({
-            "chunk_id": ids[idx] if idx < len(ids) else "",
-            "text": documents[idx],
-            "metadata": metadatas[idx] if idx < len(metadatas) else {},
-            "distance": distances[idx] if idx < len(distances) else None
+            "chunk_id": row["chunk_id"],
+            "text": row["content"],
+            "metadata": {
+                "user_id": row["user_id"],
+                "doc_id": row["doc_id"],
+                "filename": row["filename"],
+                "page": row["page"],
+                "chunk_id": row["chunk_id"]
+            },
+            "distance": float(row["distance"])
         })
 
     return retrieved
 
 
-def delete_document_vectors(doc_id: str, user_id: Optional[str] = None) -> None:
-    """Removes all chunks associated with doc_id from ChromaDB."""
-    collection = get_collection()
-    try:
-        if user_id:
-            collection.delete(where={"$and": [{"doc_id": doc_id}, {"user_id": user_id}]})
-        else:
-            collection.delete(where={"doc_id": doc_id})
-    except Exception:
-        try:
-            collection.delete(where={"doc_id": doc_id})
-        except Exception:
-            pass
+def delete_document_vectors(
+    doc_id: str,
+    user_id: Optional[str] = None
+) -> None:
+
+    if not user_id:
+        raise ValueError("User ID is required.")
+
+    init_vector_store()
+
+    with get_connection() as conn:
+        conn.execute("""
+            DELETE FROM document_chunks
+            WHERE doc_id = %s AND user_id = %s
+        """, (doc_id, user_id))
 
 
 def reset_user_vectors(user_id: str) -> None:
-    """Deletes all chunks belonging to a specific user."""
-    collection = get_collection()
-    try:
-        collection.delete(where={"user_id": user_id})
-    except Exception:
-        pass
+
+    if not user_id:
+        raise ValueError("User ID is required.")
+
+    init_vector_store()
+
+    with get_connection() as conn:
+        conn.execute("""
+            DELETE FROM document_chunks
+            WHERE user_id = %s
+        """, (user_id,))
 
 
-def reset_collection() -> None:
-    """Deletes the collection and recreates it empty."""
-    global _chroma_client, _collection
-    if _chroma_client is not None:
-        try:
-            _chroma_client.delete_collection(COLLECTION_NAME)
-        except Exception:
-            pass
-        _collection = None
+def count_user_vectors(user_id: str) -> int:
+
+    if not user_id:
+        raise ValueError("User ID is required.")
+
+    init_vector_store()
+
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT COUNT(*) AS total
+            FROM document_chunks
+            WHERE user_id = %s
+        """, (user_id,)).fetchone()
+
+    return int(row["total"])
+
+
+class VectorStore:
+    def count(self, user_id: str) -> int:
+        return count_user_vectors(user_id)
+
+
+def get_collection():
+    init_vector_store()
+    return VectorStore()
+
+
+def reset_collection():
+    raise RuntimeError(
+        "Global reset is disabled. Use reset_user_vectors."
+    )
