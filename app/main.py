@@ -1,5 +1,11 @@
 import os
 import uuid
+import tempfile
+import datetime
+import jwt
+import httpx
+from urllib.parse import quote
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
@@ -32,7 +38,8 @@ from app.rag.retrieval import (
     retrieve_top_chunks,
     delete_document_vectors,
     reset_user_vectors,
-    get_collection,
+    count_user_vectors,
+    init_vector_store,
     CHROMA_DIR,
     EMBEDDING_MODEL_NAME
 )
@@ -43,12 +50,39 @@ from app.rag.generation import (
     EXACT_INSUFFICIENT_MSG
 )
 
-UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "uploads")
-Path(UPLOAD_DIR).mkdir(parents=True, exist_ok=True)
-Path(CHROMA_DIR).mkdir(parents=True, exist_ok=True)
+JWT_SECRET = os.environ["JWT_SECRET"]
+SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+SUPABASE_SECRET_KEY = os.environ["SUPABASE_SECRET_KEY"]
+MAX_FILE_SIZE = 10 * 1024 * 1024
 
-# Initialize database
+
+def storage_request(method, key, content=None):
+    url = SUPABASE_URL + "/storage/v1/object/" + quote("documents/" + key, safe="/")
+    headers = {"apikey": SUPABASE_SECRET_KEY}
+    if not SUPABASE_SECRET_KEY.startswith("sb_secret_"):
+        headers["Authorization"] = "Bearer " + SUPABASE_SECRET_KEY
+    if content is not None:
+        headers["Content-Type"] = "application/octet-stream"
+    with httpx.Client(timeout=60) as client:
+        response = client.request(method, url, headers=headers, content=content)
+        response.raise_for_status()
+        return response.content
+
+
+@contextmanager
+def temporary_document(content, filename):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / ("document" + Path(filename).suffix.lower())
+        path.write_bytes(content)
+        yield str(path)
+
+
+def issue_token(user_id):
+    return jwt.encode({"sub": user_id, "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)}, JWT_SECRET, algorithm="HS256")
+
+
 init_db()
+init_vector_store()
 
 app = FastAPI(
     title="Academic Document Intelligence",
@@ -63,8 +97,8 @@ async def health_check():
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["https://rag-llm-jade.vercel.app", "https://rag-llm-w0uv.onrender.com"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -101,18 +135,16 @@ class StudyRequest(BaseModel):
 # --- Auth Dependency ---
 
 def get_current_user_id(authorization: Optional[str] = Header(None)) -> str:
-    """
-    Extracts user_id from Authorization header.
-    Format: 'Bearer <user_id>' or '<user_id>'.
-    Defaults to 'anonymous' if no auth header for backward compatibility.
-    """
-    if not authorization:
-        return "anonymous"
-    
-    token = authorization.replace("Bearer ", "").strip()
-    if not token:
-        return "anonymous"
-    return token
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Please log in.")
+    try:
+        payload = jwt.decode(authorization[7:].strip(), JWT_SECRET, algorithms=["HS256"], options={"require": ["sub", "exp"]})
+        user_id = payload["sub"]
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid or expired session. Please log in again.")
+    if not get_user_by_id(user_id):
+        raise HTTPException(status_code=401, detail="Account not found.")
+    return user_id
 
 
 # --- API Routes ---
@@ -130,13 +162,13 @@ async def register(req: RegisterRequest):
         user = create_user(name=req.name, email=req.email, password=req.password)
         return {
             "message": "Account created successfully.",
-            "token": user["user_id"],
+            "token": issue_token(user["user_id"]),
             "user": user
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Registration failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Registration failed. Check server logs.")
 
 
 @router.post("/auth/login")
@@ -147,7 +179,7 @@ async def login(req: LoginRequest):
     
     return {
         "message": "Login successful.",
-        "token": user["user_id"],
+        "token": issue_token(user["user_id"]),
         "user": user
     }
 
@@ -179,7 +211,9 @@ async def upload_document(
             detail=f"Unsupported file format '{ext}'. Only PDF, DOCX, and TXT files are accepted."
         )
 
-    content = await file.read()
+    content = await file.read(MAX_FILE_SIZE + 1)
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="Maximum file size is 10 MB.")
     if not content:
         raise HTTPException(status_code=400, detail="The uploaded file is empty.")
 
@@ -192,24 +226,13 @@ async def upload_document(
         )
 
     doc_id = str(uuid.uuid4())
-    safe_file_name = f"{user_id}_{doc_id}_{filename}"
-    file_path = os.path.join(UPLOAD_DIR, safe_file_name)
-
+    file_path = f"{user_id}/{doc_id}{ext}"
+    stored = False
     try:
-        with open(file_path, "wb") as f:
-            f.write(content)
-
-        # Extract text & split into chunks with user_id metadata
-        chunks, total_pages = extract_chunks_from_file(
-            file_path=file_path,
-            filename=filename,
-            doc_id=doc_id,
-            user_id=user_id,
-            chunk_size=800,
-            chunk_overlap=100
-        )
-
-        # Vector indexing
+        with temporary_document(content, filename) as local_path:
+            chunks, total_pages = extract_chunks_from_file(local_path, filename, doc_id, user_id=user_id)
+        storage_request("POST", file_path, content)
+        stored = True
         add_chunks_to_vector_store(chunks)
 
         # SQLite metadata
@@ -232,14 +255,21 @@ async def upload_document(
             }
         )
 
-    except ValueError as ve:
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as e:
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        raise HTTPException(status_code=500, detail=f"Failed to process document: {str(e)}")
+    except Exception as exc:
+        try:
+            delete_document_vectors(doc_id, user_id=user_id)
+        except Exception:
+            pass
+        if stored:
+            try:
+                storage_request("DELETE", file_path)
+            except Exception:
+                pass
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=str(exc))
+        import logging
+        logging.exception("Document upload failed")
+        raise HTTPException(status_code=500, detail="Failed to process document. Check server logs.")
 
 
 @router.get("/documents")
@@ -257,14 +287,13 @@ async def preview_document(doc_id: str, user_id: str = Depends(get_current_user_
 
     file_path = doc.get("file_path")
     text_preview = ""
-    if file_path and os.path.exists(file_path):
+    if file_path:
         try:
-            chunks, _ = extract_chunks_from_file(file_path, doc["filename"], doc_id, user_id=user_id)
-            if chunks:
-                sample_texts = [c["text"] for c in chunks[:4]]
-                text_preview = "\n\n---\n\n".join(sample_texts)
-        except Exception as e:
-            text_preview = f"Could not extract preview: {str(e)}"
+            with temporary_document(storage_request("GET", file_path), doc["filename"]) as local_path:
+                chunks, _ = extract_chunks_from_file(local_path, doc["filename"], doc_id, user_id=user_id)
+            text_preview = "\n\n---\n\n".join(c["text"] for c in chunks[:4])
+        except Exception:
+            raise HTTPException(status_code=502, detail="Could not retrieve document preview.")
 
     return {
         "document": doc,
@@ -279,13 +308,13 @@ async def delete_document(doc_id: str, user_id: str = Depends(get_current_user_i
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    # 1. Remove physical file
     file_path = doc.get("file_path")
-    if file_path and os.path.exists(file_path):
+    if file_path:
         try:
-            os.remove(file_path)
-        except OSError:
-            pass
+            storage_request("DELETE", file_path)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise HTTPException(status_code=502, detail="Could not delete stored file.")
 
     # 2. Remove ChromaDB vectors
     delete_document_vectors(doc_id, user_id=user_id)
@@ -392,31 +421,21 @@ async def clear_history(user_id: str = Depends(get_current_user_id)):
 async def reindex_documents(user_id: str = Depends(get_current_user_id)):
     """Rebuilds ChromaDB index for the current user from stored files."""
     documents = get_all_documents(user_id)
-    reset_user_vectors(user_id)
-
     total_chunks = 0
     reindexed_count = 0
-
     for doc in documents:
-        file_path = doc.get("file_path")
-        if file_path and os.path.exists(file_path):
-            try:
-                chunks, _ = extract_chunks_from_file(
-                    file_path=file_path,
-                    filename=doc["filename"],
-                    doc_id=doc["doc_id"],
-                    user_id=user_id,
-                    chunk_size=800,
-                    chunk_overlap=100
-                )
-                add_chunks_to_vector_store(chunks)
-                total_chunks += len(chunks)
-                reindexed_count += 1
-            except Exception:
-                pass
+        try:
+            with temporary_document(storage_request("GET", doc["file_path"]), doc["filename"]) as local_path:
+                chunks, _ = extract_chunks_from_file(local_path, doc["filename"], doc["doc_id"], user_id=user_id)
+            add_chunks_to_vector_store(chunks)
+            total_chunks += len(chunks)
+            reindexed_count += 1
+        except Exception:
+            import logging
+            logging.exception("Reindex failed")
 
     return {
-        "message": "Reindex complete.",
+        "message": "Reindex complete." if reindexed_count == len(documents) else "Some documents could not be reindexed.",
         "documents_reindexed": reindexed_count,
         "total_chunks_indexed": total_chunks
     }
@@ -425,22 +444,21 @@ async def reindex_documents(user_id: str = Depends(get_current_user_id)):
 @router.get("/settings")
 async def get_system_settings(user_id: str = Depends(get_current_user_id)):
     docs = get_all_documents(user_id)
-    collection = get_collection()
     return {
         "ollama_endpoint": OLLAMA_BASE_URL,
         "ollama_model": os.environ.get("OLLAMA_MODEL", OLLAMA_MODEL),
         "embedding_model": EMBEDDING_MODEL_NAME,
-        "vector_db": "ChromaDB (Persistent)",
+        "vector_db": "Supabase pgvector",
         "vector_db_path": CHROMA_DIR,
-        "database": "SQLite (rag_academic.db)",
+        "database": "Supabase PostgreSQL",
         "user_documents_count": len(docs),
-        "total_vectors_in_store": collection.count(),
-        "processing_mode": "Local Processing Enabled",
+        "total_vectors_in_store": count_user_vectors(user_id),
+        "processing_mode": "Cloud backend",
         "privacy_guarantees": [
-            "Documents processed and chunked locally",
-            "Embeddings generated locally (all-MiniLM-L6-v2)",
-            "ChromaDB persistent vector store on local disk",
-            "Local LLM inference via Ollama (No cloud AI APIs)",
+            "Documents processed and chunked on backend",
+            "Embeddings generated on backend (FastEmbed)",
+            "Private cloud document and vector storage",
+            "Groq cloud inference when configured; retrieved text is sent to Groq",
             "User-isolated documents and vector search"
         ]
     }
