@@ -69,7 +69,8 @@ async def query_local_llm(question: str, context_chunks: List[Dict[str, Any]]) -
                             {"role": "user", "content": user_prompt}
                         ],
                         "temperature": 0.0,
-                        "max_tokens": 350
+"max_completion_tokens": 2048,
+"reasoning_effort": "low"
                     }
                 )
                 resp.raise_for_status()
