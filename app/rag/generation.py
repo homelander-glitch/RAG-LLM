@@ -73,7 +73,12 @@ async def query_local_llm(question: str, context_chunks: List[Dict[str, Any]]) -
 "reasoning_effort": "low"
                     }
                 )
-                resp.raise_for_status()
+                               if resp.is_error:
+                    return {
+                        "answer": f"Groq Error {resp.status_code}: {resp.text}",
+                        "sources": []
+                    }
+
                 data = resp.json()
                 answer_text = data["choices"][0]["message"]["content"].strip()
         except Exception as e:
